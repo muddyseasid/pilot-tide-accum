@@ -44,9 +44,14 @@ orchestrator      (coordinates all seven subpackages)
 - 对剩余候选计算路由权重时先减去当前有效集最大值 `max_logit`，再在高精度十进制下汇总指数项并归一，确保粗排分值处于 `+1200` 或 `-1200` 时既不溢出也不退化为 `0/0`。
 
 ### 3.5 版本规则跨模块传播与回滚隔离
-- `PilotEpochStore` 以 SQLite WAL 模式及 `BEGIN IMMEDIATE` 事务管理 `pilot_epochs`、`berth_commits` 与 `roster_snapshots`。
+- `PilotEpochStore` 以 SQLite WAL 模式及 `BEGIN IMMEDIATE` 事务管理 `pilot_epochs`、`berth_commits`、`roster_snapshots` 与 `withdrawal_records`。
 - 编排器将当前激活规则的 `epoch_version`、`watermark_epoch_s`、`max_gust_knots`、`max_tide_drift_m`、`learning_rate`、`max_grad_norm` 与 `closed_sectors` 同步下发给接入、阵风隔离、分片归约与权重步进四个下游模块。
-- 发布新版本或执行 `rollback_epoch` 时，校验乐观锁 `rev` 并调用 `RosterWeightStepper.switch_epoch` 立即清空旧版本未提交微批缓冲，阻断跨版本梯度串扰。
+- 发布新版本或执行 `rollback_epoch` 时，校验乐观锁 `rev` 并调用 `RosterWeightStepper.switch_epoch` 立即清空旧版本未提交微批缓冲，阻断跨版本梯度串扰；回滚事务同时把更高版本的 `COMMITTED` 批次原子标记为 `VOIDED`。
+
+### 3.6 撤回、整批重算、对账与旧榜保留 (`reconcile_audit`)
+- 编排器所有变更（提交、撤回、发布、回滚）都在同一把可重入锁内完成，并在变更后调用 `rebuild_epoch_projection`：从账本读取该 epoch 全部 `COMMITTED` 批次的 24 位量化贡献与持久化榜单载荷，经 `ChannelRankMerger` 精确合并得到当前名次/digest，再以版本 `seed_weights_json` 为种子按提交顺序重放权重步进。因此在线状态、重启后状态与"剩余船期整批重算"三者严格一致；撤回与发布并发时的任意交错都可线性化为某一串行顺序。
+- `withdraw_batch` 先计算 `before`/`after` 投影与 `before - withdrawn == after` 的量化校验，再由 `PilotEpochStore.apply_withdrawal` 在单事务内把批次置 `RETRACTED` 并写入不可变 `withdrawal_records`（含 `report_digest`）；`RosterReconciler.reconcile(withdrawal_id=...)` 仅凭持久化回执即可复算同一结论，保证重启前后一致。
+- `inventory_channels` 以 SQLite 游标逐行流式读取载荷，按四航道聚合计数、分值极值与定长 Top-8 堆，峰值内存与单批载荷同阶；`plan_retention` 以 7 天迟来复核窗口为保留时长、最新 64 条为写入侧数量上限，并对窗口内撤回关联快照加保护，逐条输出 keep/expire 依据，`apply=True` 才物理删除。
 
 ## 4. 二期演进挂钩（Phase-2 Extension Hooks）
 

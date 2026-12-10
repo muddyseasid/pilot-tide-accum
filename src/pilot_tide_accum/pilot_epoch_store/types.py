@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 from pilot_tide_accum.roster_weight_step.types import FeatureWeights
 
 
 class VersionConflictError(RuntimeError):
     """Raised when an optimistic-locking revision check fails during epoch mutation."""
+
+
+class CommitStateConflictError(RuntimeError):
+    """Raised when a ledger batch cannot transition (e.g. withdrawing a rollback-voided batch)."""
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,7 @@ class PilotEpochRule:
     closed_sectors: tuple[str, ...]
     is_active: bool
     notes: str = ""
+    seed_weights: FeatureWeights | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rule metadata for API state and audit responses."""
@@ -40,6 +45,7 @@ class PilotEpochRule:
             "closed_sectors": list(self.closed_sectors),
             "is_active": self.is_active,
             "notes": self.notes,
+            "seed_weights": None if self.seed_weights is None else self.seed_weights.to_dict(),
         }
 
 
@@ -56,10 +62,27 @@ class BerthCommitRecord:
     grad_sum_q: tuple[str, str, str, str]
     weights: FeatureWeights
     created_at_s: int
+    loss_sum_q: str | None = None
+    score_sum_q: str | None = None
+    rank_payload: dict[str, Any] | None = field(default=None, compare=False)
+    voided_at_s: int | None = None
+    void_reason: str = ""
+    withdrawn_at_s: int | None = None
+    withdrawal_id: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    @property
+    def is_voided(self) -> bool:
+        """True when the batch was invalidated by a tidal-rule rollback."""
+        return self.status == "VOIDED"
+
+    @property
+    def is_retracted(self) -> bool:
+        """True when the batch was withdrawn after a late schedule change."""
+        return self.status == "RETRACTED"
+
+    def to_dict(self, *, include_payload: bool = False) -> dict[str, Any]:
         """Serialize commit record for operational audits."""
-        return {
+        payload: dict[str, Any] = {
             "batch_id": self.batch_id,
             "epoch_version": self.epoch_version,
             "status": self.status,
@@ -69,7 +92,59 @@ class BerthCommitRecord:
             "grad_sum_q": list(self.grad_sum_q),
             "weights": self.weights.to_dict(),
             "created_at_s": self.created_at_s,
+            "loss_sum_q": self.loss_sum_q,
+            "score_sum_q": self.score_sum_q,
+            "voided": self.is_voided,
+            "voided_at_s": self.voided_at_s,
+            "void_reason": self.void_reason,
+            "retracted": self.is_retracted,
+            "withdrawn_at_s": self.withdrawn_at_s,
+            "withdrawal_id": self.withdrawal_id,
         }
+        if include_payload and self.rank_payload is not None:
+            payload["rank_payload"] = self.rank_payload
+        return payload
+
+
+@dataclass(frozen=True)
+class WithdrawalRecord:
+    """Durable receipt for one late-schedule shard withdrawal and its reconciliation conclusion."""
+
+    withdrawal_id: str
+    batch_id: str
+    epoch_version: int
+    reason: str
+    requested_by: str
+    created_at_s: int
+    before_status: str
+    before_digest: str
+    after_digest: str
+    removed_active_count: int
+    remaining_active_count: int
+    conclusion: str
+    report_digest: str
+    payload: dict[str, Any] = field(default_factory=dict, compare=False)
+
+    def to_dict(self, *, include_payload: bool = True) -> dict[str, Any]:
+        """Serialize withdrawal receipt for API responses and restart replay."""
+        data: dict[str, Any] = {
+            "withdrawal_id": self.withdrawal_id,
+            "batch_id": self.batch_id,
+            "epoch_version": self.epoch_version,
+            "reason": self.reason,
+            "requested_by": self.requested_by,
+            "created_at_s": self.created_at_s,
+            "before_status": self.before_status,
+            "before_digest": self.before_digest,
+            "after_digest": self.after_digest,
+            "removed_active_count": self.removed_active_count,
+            "remaining_active_count": self.remaining_active_count,
+            "conclusion": self.conclusion,
+            "report_digest": self.report_digest,
+        }
+        if include_payload:
+            data["reconciliation_payload"] = self.payload
+        return data
 
 
 @dataclass(frozen=True)
@@ -83,6 +158,7 @@ class RosterSnapshot:
     canonical_digest: str
     top_roster: tuple[dict[str, Any], ...]
     weights: FeatureWeights
+    created_at_s: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize snapshot for JSON checkpoint queries."""
@@ -94,6 +170,7 @@ class RosterSnapshot:
             "canonical_digest": self.canonical_digest,
             "top_roster": list(self.top_roster),
             "weights": self.weights.to_dict(),
+            "created_at_s": self.created_at_s,
         }
 
 
@@ -105,3 +182,5 @@ class RollbackReceipt:
     target_version: int
     new_rev: int
     invalidated_commits: int
+    voided_batch_ids: tuple[str, ...] = ()
+    voided_batch_epochs: tuple[int, ...] = ()

@@ -145,7 +145,7 @@ class ChannelRankMerger:
         """Associatively and commutatively reduce multiple sector shards."""
         shard_list = sorted(shards, key=lambda s: s.shard_id)
         if not shard_list:
-            return self._build_merged(1, (), 0, [_ZERO_Q] * 4, _ZERO_Q, _ZERO_Q, ())
+            return self.empty_result(epoch_version=1)
         epoch = shard_list[0].epoch_version
         with localcontext() as ctx:
             ctx.prec = 34
@@ -162,6 +162,10 @@ class ChannelRankMerger:
                 score_sum = _q24(score_sum + Decimal(shard.score_sum_q))
                 all_entries.extend(shard.entries)
             return self._build_merged(epoch, tuple(s.shard_id for s in shard_list), active_count, grad_sums, loss_sum, score_sum, all_entries)
+
+    def empty_result(self, epoch_version: int = 1) -> MergedRankResult:
+        """Build the canonical zero-contribution merged result for an epoch."""
+        return self._build_merged(epoch_version, (), 0, [_ZERO_Q] * 4, _ZERO_Q, _ZERO_Q, ())
 
     def retract_shard(
         self,

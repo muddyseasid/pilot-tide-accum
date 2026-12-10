@@ -47,6 +47,34 @@ def _build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("PILOT_TIDE_DB", ":memory:"),
         help="SQLite database file path or :memory:",
     )
+
+    withdraw_p = sub.add_parser("withdraw", help="Withdraw a late-rescheduled batch/shard")
+    withdraw_p.add_argument("--batch-id", required=True, help="Committed batch id to withdraw")
+    withdraw_p.add_argument("--epoch", type=int, default=None, help="Epoch version (default: active)")
+    withdraw_p.add_argument("--reason", type=str, default="schedule-reschedule", help="Withdrawal reason")
+    withdraw_p.add_argument("--requested-by", type=str, default="duty-officer", help="Operator identity")
+    withdraw_p.add_argument("--withdrawal-id", type=str, default=None, help="Optional stable withdrawal id")
+    withdraw_p.add_argument("--now", type=int, default=None, help="Override clock seconds (tests/replay)")
+    withdraw_p.add_argument("--db", type=str, default=os.environ.get("PILOT_TIDE_DB", ":memory:"))
+
+    reconcile_p = sub.add_parser("reconcile", help="Ledger reconciliation with void markers and retention basis")
+    reconcile_p.add_argument("--withdrawal-id", type=str, default=None)
+    reconcile_p.add_argument("--batch-id", type=str, default=None)
+    reconcile_p.add_argument("--epoch", type=int, default=None)
+    reconcile_p.add_argument("--now", type=int, default=None)
+    reconcile_p.add_argument("--retention-seconds", type=int, default=None)
+    reconcile_p.add_argument("--apply-retention", action="store_true", help="Delete expired snapshots")
+    reconcile_p.add_argument("--db", type=str, default=os.environ.get("PILOT_TIDE_DB", ":memory:"))
+
+    inventory_p = sub.add_parser("inventory", help="Streaming multi-channel inventory with memory metrics")
+    inventory_p.add_argument("--epoch", type=int, default=None)
+    inventory_p.add_argument("--db", type=str, default=os.environ.get("PILOT_TIDE_DB", ":memory:"))
+
+    retention_p = sub.add_parser("retention", help="Show or apply old leaderboard retention policy")
+    retention_p.add_argument("--now", type=int, default=None)
+    retention_p.add_argument("--review-window-seconds", type=int, default=None)
+    retention_p.add_argument("--apply", action="store_true", help="Actually delete expired snapshots")
+    retention_p.add_argument("--db", type=str, default=os.environ.get("PILOT_TIDE_DB", ":memory:"))
     return parser
 
 
@@ -107,6 +135,54 @@ def run_fault_replay_command(seed: int) -> dict[str, object]:
         orch.close()
 
 
+def run_withdraw_command(
+    db_path: str, batch_id: str, epoch: int | None, reason: str,
+    requested_by: str, withdrawal_id: str | None, now_s: int | None,
+) -> dict[str, object]:
+    """Withdraw one old batch/shard and print its restart-stable reconciliation receipt."""
+    orch = PilotTideOrchestrator(db_path=db_path)
+    try:
+        return orch.withdraw_batch(
+            batch_id=batch_id, epoch_version=epoch, reason=reason,
+            requested_by=requested_by, withdrawal_id=withdrawal_id, now_s=now_s,
+        )
+    finally:
+        orch.close()
+
+
+def run_reconcile_command(
+    db_path: str, withdrawal_id: str | None, batch_id: str | None, epoch: int | None,
+    now_s: int | None, retention_seconds: int | None, apply_retention: bool,
+) -> dict[str, object]:
+    """Run the deterministic ledger reconciliation report."""
+    orch = PilotTideOrchestrator(db_path=db_path)
+    try:
+        return orch.reconcile(
+            withdrawal_id=withdrawal_id, batch_id=batch_id, epoch_version=epoch,
+            now_s=now_s, apply_retention=apply_retention, retention_seconds=retention_seconds,
+        )
+    finally:
+        orch.close()
+
+
+def run_inventory_command(db_path: str, epoch: int | None) -> dict[str, object]:
+    """Run the streaming multi-channel inventory scan."""
+    orch = PilotTideOrchestrator(db_path=db_path)
+    try:
+        return orch.inventory_channels(epoch_version=epoch)
+    finally:
+        orch.close()
+
+
+def run_retention_command(db_path: str, now_s: int | None, review_window_s: int | None, apply: bool) -> dict[str, object]:
+    """Plan or apply the old-leaderboard retention policy with its basis."""
+    orch = PilotTideOrchestrator(db_path=db_path)
+    try:
+        return orch.plan_snapshot_retention(now_s=now_s, review_window_s=review_window_s, apply=apply)
+    finally:
+        orch.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning POSIX exit status."""
     parser = _build_parser()
@@ -126,6 +202,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = run_fault_replay_command(args.seed)
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if payload["passed"] else 1
+
+    if args.command == "withdraw":
+        payload = run_withdraw_command(
+            db_path=args.db, batch_id=args.batch_id, epoch=args.epoch,
+            reason=args.reason, requested_by=args.requested_by,
+            withdrawal_id=args.withdrawal_id, now_s=args.now,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if payload.get("conclusion") == "MATCHED" else 1
+
+    if args.command == "reconcile":
+        payload = run_reconcile_command(
+            db_path=args.db, withdrawal_id=args.withdrawal_id, batch_id=args.batch_id,
+            epoch=args.epoch, now_s=args.now, retention_seconds=args.retention_seconds,
+            apply_retention=args.apply_retention,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if payload.get("consistent") else 1
+
+    if args.command == "inventory":
+        payload = run_inventory_command(db_path=args.db, epoch=args.epoch)
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "retention":
+        payload = run_retention_command(
+            db_path=args.db, now_s=args.now,
+            review_window_s=args.review_window_seconds, apply=args.apply,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
 
     if args.command == "serve":
         orch = PilotTideOrchestrator(db_path=args.db)
