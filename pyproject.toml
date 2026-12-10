@@ -1,0 +1,19 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pilot-tide-accum"
+version = "1.0.0"
+description = "Port pilotage tidal berthing roster micro-batch gradient accumulation and deterministic rerank equivalence engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+pilot-tide-accum = "pilot_tide_accum.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
